@@ -7,7 +7,7 @@ Sistema autónomo de automatización de timbres escolares por **audio puro** hac
 En tu Raspberry Pi o PC Linux, clona el repositorio y ejecuta el instalador como superusuario:
 
 ```bash
-git clone http://github.com/aosucas499//campana-os
+git clone <URL-DE-TU-REPOSITORIO> campana-os
 cd campana-os
 sudo ./install.sh
 ```
