@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -370,7 +371,9 @@ def save_state(data: Dict[str, Any]) -> None:
     }
     data["systemdSync"]["activeTimerCount"] = count_active_timers(data)
     data["serverTimeIso"] = now_iso()
-    SCHEDULE_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path = SCHEDULE_PATH.parent / ".schedule.json.web.tmp"
+    tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp_path), str(SCHEDULE_PATH))
 
 
 def sync_systemd_timers(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1069,9 +1072,73 @@ class CampanaHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Ruta no encontrada"})
 
 
+def is_systemd_timer_active(schedule_id: str) -> bool:
+    unit_id = re.sub(r"[^a-zA-Z0-9_-]", "-", str(schedule_id))
+    timer_name = "campana-ring-{0}.timer".format(unit_id)
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", timer_name],
+            check=False,
+            timeout=2,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def scheduled_fallback_loop() -> None:
+    last_minute_key = ""
+    while True:
+        time.sleep(1.0)
+        try:
+            now_dt = datetime.datetime.now()
+            date_iso = now_dt.strftime("%Y-%m-%d")
+            hhmm = now_dt.strftime("%H:%M")
+            minute_key = "{0} {1}".format(date_iso, hhmm)
+            if minute_key == last_minute_key:
+                continue
+            last_minute_key = minute_key
+            weekday = now_dt.isoweekday()
+
+            with STATE_LOCK:
+                if not SCHEDULE_PATH.exists():
+                    continue
+                data = load_state()
+                active_id = data.get("activeProfileId")
+                matching = [
+                    s
+                    for s in data.get("schedules", [])
+                    if s.get("enabled", True)
+                    and s.get("profileId") == active_id
+                    and s.get("time") == hhmm
+                    and weekday in (s.get("days") or [])
+                ]
+
+            if not matching:
+                continue
+
+            for item in matching:
+                if is_systemd_timer_active(str(item.get("id", ""))):
+                    continue
+
+                if RUNNER_SCRIPT.exists():
+                    proc = subprocess.run(
+                        [sys.executable, str(RUNNER_SCRIPT), "--schedule-id", str(item.get("id", ""))],
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        sys.stderr.write("[CampanaWeb] Fallo ejecutando toque programado {0}\\n".format(item.get("id")))
+                        sys.stderr.flush()
+        except Exception as exc:
+            sys.stderr.write("[CampanaWeb] Error en bucle programado: {0}\\n".format(exc))
+            sys.stderr.flush()
+
+
 def main() -> None:
     data = load_state()
     port = int(os.environ.get("PORT") or data.get("security", {}).get("webPort") or 3000)
+    worker = threading.Thread(target=scheduled_fallback_loop, daemon=True)
+    worker.start()
     server = ThreadingHTTPServer(("0.0.0.0", port), CampanaHandler)
     sys.stdout.write("CampanaOS Web Panel escuchando en http://0.0.0.0:{0}\\n".format(port))
     sys.stdout.flush()

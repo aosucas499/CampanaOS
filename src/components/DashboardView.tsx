@@ -58,6 +58,15 @@ export function DashboardView({
   const jsDay = now.getDay();
   const todayWeekday = jsDay === 0 ? 7 : jsDay;
   const currentHhMm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const todayLocalDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+  const todayAutoLogs = state.logs.filter((l) => {
+    if (l.source !== 'automatico') return false;
+    const d = new Date(l.timestamp);
+    if (Number.isNaN(d.getTime())) return false;
+    const logDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return logDate === todayLocalDate;
+  });
 
   const todaySchedules = state.schedules
     .filter((s) => s.profileId === state.activeProfileId && s.days.includes(todayWeekday))
@@ -294,6 +303,42 @@ export function DashboardView({
                 const tone = state.tones.find((t) => t.id === item.toneId);
                 const passed = item.time < currentHhMm;
                 const isNext = nextBell?.isToday && nextBell.schedule.id === item.id;
+                const matchingLog = todayAutoLogs.find(
+                  (l) =>
+                    l.timeDisplay.startsWith(`${item.time}:`) &&
+                    (l.label === item.label || l.label.startsWith(`${item.label} (`)),
+                );
+
+                let statusText = 'Pendiente';
+                let statusColor = 'text-slate-600';
+                if (!item.enabled) {
+                  statusText = 'Desactivado';
+                  statusColor = 'text-slate-400';
+                } else if (activeHoliday) {
+                  statusText = 'Omitido (festivo)';
+                  statusColor = 'text-amber-700';
+                } else if (isNext) {
+                  statusText = 'Siguiente';
+                  statusColor = 'text-emerald-700';
+                } else if (matchingLog) {
+                  if (matchingLog.status === 'completado') {
+                    statusText = 'Ejecutado';
+                    statusColor = 'text-emerald-700';
+                  } else if (matchingLog.status === 'error-audio') {
+                    statusText = 'Error de audio';
+                    statusColor = 'text-red-700';
+                  } else if (matchingLog.status === 'omitido-festivo') {
+                    statusText = 'Omitido (festivo)';
+                    statusColor = 'text-amber-700';
+                  } else {
+                    statusText = 'Silenciado';
+                    statusColor = 'text-amber-700';
+                  }
+                } else if (passed) {
+                  statusText = 'Hora pasada';
+                  statusColor = 'text-slate-400';
+                }
+
                 return (
                   <div
                     key={item.id}
@@ -336,28 +381,8 @@ export function DashboardView({
                     </div>
 
                     <div className="flex items-center gap-3 shrink-0">
-                      <span
-                        className={`text-xs font-medium whitespace-nowrap ${
-                          !item.enabled
-                            ? 'text-slate-400'
-                            : activeHoliday
-                              ? 'text-amber-700'
-                              : isNext
-                                ? 'text-emerald-700'
-                                : passed
-                                  ? 'text-slate-400'
-                                  : 'text-slate-600'
-                        }`}
-                      >
-                        {!item.enabled
-                          ? 'Desactivado'
-                          : activeHoliday
-                            ? 'Omitido (festivo)'
-                            : isNext
-                              ? 'Siguiente'
-                              : passed
-                                ? 'Completado'
-                                : 'Pendiente'}
+                      <span className={`text-xs font-medium whitespace-nowrap ${statusColor}`}>
+                        {statusText}
                       </span>
                       <button
                         type="button"
@@ -429,14 +454,18 @@ export function DashboardView({
                       className={`text-xs font-medium ${
                         log.status === 'completado'
                           ? 'text-emerald-700'
-                          : 'text-amber-700'
+                          : log.status === 'error-audio'
+                            ? 'text-red-700'
+                            : 'text-amber-700'
                       }`}
                     >
                       {log.status === 'completado'
                         ? 'Ejecutado'
-                        : log.status === 'omitido-festivo'
-                          ? 'Omitido festivo'
-                          : 'Silenciado'}
+                        : log.status === 'error-audio'
+                          ? 'Error de audio'
+                          : log.status === 'omitido-festivo'
+                            ? 'Omitido festivo'
+                            : 'Silenciado'}
                     </div>
                   </div>
                 </div>

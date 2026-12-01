@@ -292,48 +292,329 @@ async function syncSystemdTimersIfInstalled(s: BellAppState): Promise<SystemdSyn
   });
 }
 
-function triggerHostAudioPlayback(
+function synthesizeBuiltInWavSync(tone: AudioTone, targetPath: string) {
+  if (fs.existsSync(targetPath)) return;
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+
+  const sampleRate = 44100;
+  const kind = tone.synthPreset ?? tone.id;
+  const notes: Array<{ start: number; dur: number; freq: number; amp: number }> = [];
+
+  if (kind.includes('westminster')) {
+    const seq = [659.25, 523.25, 587.33, 392.0];
+    seq.forEach((freq, idx) => {
+      notes.push({ start: idx * 0.52, dur: 1.3, freq, amp: 0.5 });
+    });
+  } else if (kind.includes('soft')) {
+    [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
+      notes.push({ start: idx * 0.25, dur: 1.4, freq, amp: 0.45 });
+    });
+  } else if (kind.includes('recess')) {
+    notes.push({ start: 0.0, dur: 1.1, freq: 880.0, amp: 0.55 });
+    notes.push({ start: 0.32, dur: 1.3, freq: 1174.66, amp: 0.55 });
+  } else if (kind.includes('evacuation')) {
+    for (let idx = 0; idx < 5; idx++) {
+      notes.push({ start: idx * 0.7, dur: 0.35, freq: 880.0, amp: 0.6 });
+      notes.push({ start: idx * 0.7 + 0.35, dur: 0.35, freq: 620.0, amp: 0.6 });
+    }
+  } else {
+    for (let idx = 0; idx < 28; idx++) {
+      notes.push({ start: idx * 0.075, dur: 0.16, freq: 1180.0 + (idx % 2) * 20.0, amp: 0.42 });
+    }
+  }
+
+  const totalDuration = notes.reduce((acc, n) => Math.max(acc, n.start + n.dur), 2.0);
+  const totalSamples = Math.floor(sampleRate * totalDuration);
+  const mix = new Float32Array(totalSamples);
+
+  for (const note of notes) {
+    const startIdx = Math.floor(note.start * sampleRate);
+    const len = Math.floor(note.dur * sampleRate);
+    for (let i = 0; i < len; i++) {
+      const pos = startIdx + i;
+      if (pos >= totalSamples) break;
+      const t = i / sampleRate;
+      const env = Math.exp(-2.8 * t) * Math.min(1.0, t / 0.01);
+      const val =
+        note.amp *
+        env *
+        (Math.sin(2.0 * Math.PI * note.freq * t) + 0.35 * Math.sin(2.0 * Math.PI * note.freq * 2.0 * t));
+      mix[pos] += val;
+    }
+  }
+
+  const dataByteLen = totalSamples * 2;
+  const wav = Buffer.alloc(44 + dataByteLen);
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + dataByteLen, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(dataByteLen, 40);
+
+  for (let i = 0; i < totalSamples; i++) {
+    const clamped = Math.max(-0.98, Math.min(0.98, mix[i]));
+    wav.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+  }
+
+  fs.writeFileSync(targetPath, wav);
+}
+
+function resolveAudioFileForTone(tone: AudioTone): string | null {
+  fs.mkdirSync(AUDIO_DIR, { recursive: true });
+  if (tone.category === 'custom' && tone.fileName) {
+    const customPath = path.join(AUDIO_DIR, path.basename(tone.fileName));
+    if (fs.existsSync(customPath)) return customPath;
+    if (tone.dataUrl) {
+      const b64Part = tone.dataUrl.split(',')[1];
+      if (b64Part) {
+        fs.writeFileSync(customPath, Buffer.from(b64Part, 'base64'));
+        return customPath;
+      }
+    }
+  }
+  const wavPath = path.join(AUDIO_DIR, `${tone.id}.wav`);
+  synthesizeBuiltInWavSync(tone, wavPath);
+  return fs.existsSync(wavPath) ? wavPath : null;
+}
+
+async function detectPulseSinkAsync(outputDev: string): Promise<string | null> {
+  if (outputDev === 'default') return null;
+  try {
+    const { stdout } = await execFileAsync('pactl', ['list', 'short', 'sinks'], { timeout: 3000 });
+    const sinks = stdout
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/)[1])
+      .filter(Boolean);
+
+    if (outputDev === 'hw:0,0') {
+      return (
+        sinks.find((s) => {
+          const low = s.toLowerCase();
+          return !low.includes('hdmi') && ['headphone', 'analog', 'bcm2835', 'lineout'].some((k) => low.includes(k));
+        }) ?? null
+      );
+    }
+    if (outputDev === 'hdmi') {
+      return sinks.find((s) => s.toLowerCase().includes('hdmi')) ?? null;
+    }
+    if (outputDev === 'usb-audio') {
+      return sinks.find((s) => s.toLowerCase().includes('usb')) ?? null;
+    }
+  } catch {
+    // pactl not available
+  }
+  return null;
+}
+
+function detectAlsaDeviceSync(outputDev: string): string | null {
+  if (outputDev === 'default') return null;
+  const cardsPath = '/proc/asound/cards';
+  if (fs.existsSync(cardsPath)) {
+    try {
+      const text = fs.readFileSync(cardsPath, 'utf-8');
+      const entries: Array<{ id: string; desc: string }> = [];
+      for (const line of text.split('\n')) {
+        const m = /^\s*\d+\s+\[([^\]]+)\]:\s*(.*)$/.exec(line);
+        if (m) {
+          entries.push({ id: m[1].trim(), desc: m[2].toLowerCase() });
+        }
+      }
+      if (outputDev === 'hw:0,0') {
+        const match =
+          entries.find(
+            (e) =>
+              !e.id.toLowerCase().includes('hdmi') &&
+              !e.desc.includes('hdmi') &&
+              ['headphone', 'bcm2835', 'analog', 'pch'].some((k) => e.id.toLowerCase().includes(k) || e.desc.includes(k)),
+          ) ?? entries.find((e) => !e.id.toLowerCase().includes('hdmi') && !e.desc.includes('hdmi'));
+        if (match) return `plughw:CARD=${match.id},DEV=0`;
+      } else if (outputDev === 'hdmi') {
+        const match = entries.find((e) => e.id.toLowerCase().includes('hdmi') || e.desc.includes('hdmi'));
+        if (match) return `plughw:CARD=${match.id},DEV=0`;
+      } else if (outputDev === 'usb-audio') {
+        const match = entries.find((e) => e.id.toLowerCase().includes('usb') || e.desc.includes('usb'));
+        if (match) return `plughw:CARD=${match.id},DEV=0`;
+      }
+    } catch {
+      // Ignore parse errors
+    }
+  }
+  return outputDev.startsWith('hw:') || outputDev.startsWith('plughw:') ? outputDev : null;
+}
+
+async function trimAudioSegmentAsync(
+  audioPath: string,
+  startSec: number,
+  playDurationSec: number | null,
+  targetExt: '.wav' | '.mp3',
+): Promise<{ filePath: string; cleanup: () => void } | null> {
+  if (startSec <= 0 && (!playDurationSec || playDurationSec <= 0)) return null;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'campana-trim-'));
+  const outPath = path.join(tmpDir, `segment${targetExt}`);
+  const args = ['-y', '-hide_banner', '-loglevel', 'error'];
+  if (startSec > 0) args.push('-ss', startSec.toFixed(2));
+  args.push('-i', audioPath);
+  if (playDurationSec && playDurationSec > 0) args.push('-t', playDurationSec.toFixed(2));
+  args.push('-vn');
+  if (targetExt === '.wav') {
+    args.push('-acodec', 'pcm_s16le');
+  } else {
+    args.push('-acodec', 'libmp3lame', '-q:a', '2');
+  }
+  args.push(outPath);
+
+  try {
+    await execFileAsync('ffmpeg', args, { timeout: 45000 });
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+      return {
+        filePath: outPath,
+        cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
+      };
+    }
+  } catch {
+    // ffmpeg unavailable or failed
+  }
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  return null;
+}
+
+function runPlayerProcessAsync(cmd: string, args: string[], timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    const child = spawn(cmd, args, { stdio: 'ignore' });
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
+      finish(false);
+    }, timeoutMs);
+
+    child.on('error', () => finish(false));
+    child.on('exit', (code) => finish(code === 0));
+  });
+}
+
+async function playHostAudioAsync(
   tone: AudioTone,
   hardware: HardwareConfig,
   startSec = 0,
   playDurationSec: number | null = null,
-) {
+): Promise<{ ok: boolean; error?: string }> {
   const safeStart = normalizeStartSec(startSec);
   const safeDur = normalizePlayDurationSec(playDurationSec);
-
-  if (fs.existsSync(OPT_RUNNER_SCRIPT)) {
-    const args = [OPT_RUNNER_SCRIPT, '--tone-id', tone.id];
-    if (safeStart > 0) args.push('--start-sec', String(safeStart));
-    if (safeDur !== null && safeDur > 0) args.push('--duration-sec', String(safeDur));
-    const child = spawn('/usr/bin/python3', args, {
-      detached: true,
-      stdio: 'ignore',
-    });
-    child.unref();
-    return;
+  const audioPath = resolveAudioFileForTone(tone);
+  if (!audioPath) {
+    return { ok: false, error: 'Archivo de audio no disponible' };
   }
 
-  // Fallback if running directly on a Linux PC with custom audio file
-  if (tone.category === 'custom' && tone.fileName) {
-    const localFile = path.join(AUDIO_DIR, path.basename(tone.fileName));
-    if (fs.existsSync(localFile)) {
-      const cmd = hardware.audioBackend === 'mpg123' ? 'mpg123' : 'mpv';
-      const args =
-        cmd === 'mpv'
-          ? [
-              '--no-video',
-              `--volume=${hardware.masterVolume}`,
-              ...(safeStart > 0 ? [`--start=${safeStart}`] : []),
-              ...(safeDur !== null && safeDur > 0 ? [`--length=${safeDur}`] : []),
-              localFile,
-            ]
-          : ['-q', localFile];
-      const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
-      child.on('error', () => {
-        // Ignore when running inside a headless cloud container without audio tools
-      });
-      child.unref();
+  const backend = hardware.audioBackend || 'mpv';
+  const volume = Math.max(0, Math.min(100, Number(hardware.masterVolume) || 85));
+  const outputDev = hardware.audioOutput || 'default';
+  const timeoutMs = safeDur && safeDur > 0 ? Math.max(90000, (safeDur + 25) * 1000) : 300000;
+
+  let effectivePath = audioPath;
+  let effectiveStart = safeStart;
+  let effectiveDur = safeDur;
+  let trimmed: { filePath: string; cleanup: () => void } | null = null;
+
+  if (backend !== 'mpv' && (safeStart > 0 || (safeDur !== null && safeDur > 0))) {
+    const targetExt = backend === 'mpg123' ? '.mp3' : '.wav';
+    trimmed = await trimAudioSegmentAsync(audioPath, safeStart, safeDur, targetExt);
+    if (trimmed) {
+      effectivePath = trimmed.filePath;
+      effectiveStart = 0;
+      effectiveDur = null;
     }
+  }
+
+  const pulseSink = await detectPulseSinkAsync(outputDev);
+  const alsaDev = detectAlsaDeviceSync(outputDev);
+  const mpvTrimArgs: string[] = [
+    ...(safeStart > 0 ? [`--start=${safeStart}`] : []),
+    ...(safeDur !== null && safeDur > 0 ? [`--length=${safeDur}`] : []),
+  ];
+
+  try {
+    let primaryCmd = 'mpv';
+    let primaryArgs: string[] = [];
+
+    if (backend === 'mpv') {
+      primaryArgs = ['--no-video', '--really-quiet', `--volume=${volume}`, ...mpvTrimArgs];
+      if (outputDev !== 'default') {
+        if (pulseSink) primaryArgs.push(`--audio-device=pulse/${pulseSink}`);
+        else if (alsaDev) primaryArgs.push(`--audio-device=alsa/${alsaDev}`);
+      }
+      primaryArgs.push(effectivePath);
+    } else if (backend === 'paplay') {
+      primaryCmd = 'paplay';
+      primaryArgs = [...(pulseSink ? ['--device', pulseSink] : []), effectivePath];
+    } else if (backend === 'mpg123') {
+      primaryCmd = 'mpg123';
+      primaryArgs = ['-q', effectivePath];
+    } else {
+      primaryCmd = 'aplay';
+      primaryArgs = ['-q', ...(alsaDev ? ['-D', alsaDev] : []), effectivePath];
+    }
+
+    if (await runPlayerProcessAsync(primaryCmd, primaryArgs, timeoutMs)) {
+      return { ok: true };
+    }
+
+    // Fallback 1: mpv via PulseAudio / PipeWire
+    if (
+      await runPlayerProcessAsync(
+        'mpv',
+        ['--no-video', '--really-quiet', '--ao=pulse', `--volume=${volume}`, ...mpvTrimArgs, audioPath],
+        timeoutMs,
+      )
+    ) {
+      return { ok: true };
+    }
+
+    // Fallback 2: direct ALSA (aplay for WAV without trim, or mpv --ao=alsa)
+    if (
+      effectivePath.toLowerCase().endsWith('.wav') &&
+      effectiveStart === 0 &&
+      (effectiveDur === null || effectiveDur === 0)
+    ) {
+      if (await runPlayerProcessAsync('aplay', ['-q', ...(alsaDev ? ['-D', alsaDev] : []), effectivePath], timeoutMs)) {
+        return { ok: true };
+      }
+    } else {
+      const mpvAlsaArgs = [
+        '--no-video',
+        '--really-quiet',
+        '--ao=alsa',
+        `--volume=${volume}`,
+        ...mpvTrimArgs,
+        ...(alsaDev ? [`--audio-device=alsa/${alsaDev}`] : []),
+        audioPath,
+      ];
+      if (await runPlayerProcessAsync('mpv', mpvAlsaArgs, timeoutMs)) {
+        return { ok: true };
+      }
+    }
+
+    return { ok: false, error: `No se pudo reproducir con ${backend}, PulseAudio/PipeWire ni ALSA.` };
+  } finally {
+    trimmed?.cleanup();
   }
 }
 
@@ -376,7 +657,7 @@ let secrets = loadAuthSecrets();
 let state = loadState(secrets);
 let lastCheckedMinuteKey = '';
 
-// Preview heartbeat so the dashboard agenda & logs update live even when running outside systemd
+// Scheduled bell executor & dashboard log sync for local Ubuntu/Linux host runs
 setInterval(() => {
   const now = new Date();
   const { dateIso, hhmm, weekday, timeDisplay } = getLocalIsoDateAndMinute(now);
@@ -397,29 +678,75 @@ setInterval(() => {
 
   if (matching.length === 0) return;
 
-  for (const item of matching) {
-    const tone = state.tones.find((t) => t.id === item.toneId);
+  const systemdManagesCurrentDir =
+    fs.existsSync(OPT_SYNC_SCRIPT) && path.resolve(__dirname) === '/opt/campana-os';
 
-    let status: BellLogEntry['status'] = 'completado';
-    if (activeProfile?.isSilent) {
-      status = 'silenciado';
-    } else if (holiday) {
-      status = 'omitido-festivo';
+  if (activeProfile?.isSilent || holiday) {
+    for (const item of matching) {
+      const tone = state.tones.find((t) => t.id === item.toneId);
+      const log: BellLogEntry = {
+        id: `log-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: now.toISOString(),
+        timeDisplay,
+        label: holiday ? `${item.label} (${holiday.name})` : item.label,
+        toneName: tone?.name ?? 'Timbre estándar',
+        source: 'automatico',
+        status: activeProfile?.isSilent ? 'silenciado' : 'omitido-festivo',
+      };
+      state.logs = [log, ...state.logs].slice(0, 120);
     }
-
-    const log: BellLogEntry = {
-      id: `log-${crypto.randomUUID().slice(0, 8)}`,
-      timestamp: now.toISOString(),
-      timeDisplay,
-      label: holiday ? `${item.label} (${holiday.name})` : item.label,
-      toneName: tone?.name ?? 'Timbre estándar',
-      source: 'automatico',
-      status,
-    };
-
-    state.logs = [log, ...state.logs].slice(0, 120);
+    saveState(state);
+    return;
   }
-  saveState(state);
+
+  if (systemdManagesCurrentDir) {
+    return;
+  }
+
+  void (async () => {
+    for (const item of matching) {
+      const tone = state.tones.find((t) => t.id === item.toneId) ?? state.tones[0];
+      const logId = `log-${crypto.randomUUID().slice(0, 8)}`;
+
+      const playPromise = playHostAudioAsync(
+        tone,
+        state.hardware,
+        item.startSec ?? 0,
+        item.playDurationSec ?? null,
+      );
+
+      const quickResult = await Promise.race([
+        playPromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+      ]);
+
+      const initialStatus: BellLogEntry['status'] =
+        quickResult !== null && !quickResult.ok ? 'error-audio' : 'completado';
+
+      const log: BellLogEntry = {
+        id: logId,
+        timestamp: now.toISOString(),
+        timeDisplay,
+        label: item.label,
+        toneName: tone.name,
+        source: 'automatico',
+        status: initialStatus,
+      };
+
+      state.logs = [log, ...state.logs].slice(0, 120);
+      saveState(state);
+
+      if (quickResult === null) {
+        const finalResult = await playPromise;
+        if (!finalResult.ok) {
+          state.logs = state.logs.map((entry) =>
+            entry.id === logId ? { ...entry, status: 'error-audio' } : entry,
+          );
+          saveState(state);
+        }
+      }
+    }
+  })();
 }, 1000);
 
 function isRequestAuthenticated(req: Request): boolean {
@@ -1147,7 +1474,7 @@ async function startServer() {
     const { timeDisplay } = getLocalIsoDateAndMinute(now);
     const tone = state.tones.find((t) => t.id === (toneId || 'classic-bell')) ?? state.tones[0];
 
-    triggerHostAudioPlayback(
+    void playHostAudioAsync(
       tone,
       state.hardware,
       normalizeStartSec(startSec),

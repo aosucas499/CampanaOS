@@ -1,0 +1,13 @@
+{
+  "logs": [
+    {
+      "id": "log-c0640962",
+      "timestamp": "2026-12-01T22:34:34Z",
+      "timeDisplay": "22:34:34",
+      "label": "Prueba",
+      "toneName": "Timbre",
+      "source": "automatico",
+      "status": "error-audio"
+    }
+  ]
+}

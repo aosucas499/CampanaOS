@@ -10,15 +10,22 @@ import datetime
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "schedule.json"
@@ -238,7 +245,7 @@ def play_audio(
     hardware: Dict[str, Any],
     start_sec: float = 0.0,
     play_duration: float = 0.0,
-) -> None:
+) -> bool:
     backend = str(hardware.get("audioBackend", "mpv"))
     volume = int(hardware.get("masterVolume", 85))
     output_dev = str(hardware.get("audioOutput", "default"))
@@ -281,7 +288,7 @@ def play_audio(
         try:
             res = subprocess.run(cmd, check=False, timeout=run_timeout)
             if res.returncode == 0:
-                return
+                return True
             logger.warning("El reproductor '%s' devolvió código %s; probando fallback PipeWire/ALSA.", backend, res.returncode)
         except FileNotFoundError:
             logger.warning("Reproductor '%s' no encontrado; probando fallback PipeWire/ALSA.", backend)
@@ -298,7 +305,7 @@ def play_audio(
                 timeout=run_timeout,
             )
             if res_pw.returncode == 0:
-                return
+                return True
         except Exception:
             pass
 
@@ -310,18 +317,60 @@ def play_audio(
                 if alsa_dev:
                     aplay_cmd.extend(["-D", alsa_dev])
                 aplay_cmd.append(str(effective_path))
-                subprocess.run(aplay_cmd, check=False, timeout=run_timeout)
+                res_alsa = subprocess.run(aplay_cmd, check=False, timeout=run_timeout)
+                return res_alsa.returncode == 0
             else:
                 mpv_alsa = ["mpv", "--no-video", "--really-quiet", "--ao=alsa", "--volume={0}".format(volume)] + mpv_trim_args
                 if alsa_dev:
                     mpv_alsa.append("--audio-device=alsa/{0}".format(alsa_dev))
                 mpv_alsa.append(str(audio_path))
-                subprocess.run(mpv_alsa, check=False, timeout=run_timeout)
+                res_alsa = subprocess.run(mpv_alsa, check=False, timeout=run_timeout)
+                return res_alsa.returncode == 0
         except Exception as exc:
             logger.error("Fallback ALSA falló: %s", exc)
+            return False
     finally:
         if trimmed_path is not None:
             shutil.rmtree(str(trimmed_path.parent), ignore_errors=True)
+
+
+def append_execution_log(label: str, tone_name: str, source: str, status: str) -> None:
+    """Registra el resultado real del toque automático en schedule.json."""
+    lock_path = CONFIG_PATH.parent / ".schedule.lock"
+    now_local = datetime.datetime.now()
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entry = {
+        "id": "log-" + uuid.uuid4().hex[:8],
+        "timestamp": now_utc,
+        "timeDisplay": now_local.strftime("%H:%M:%S"),
+        "label": label,
+        "toneName": tone_name,
+        "source": source,
+        "status": status,
+    }
+    lock_fh = None
+    try:
+        lock_fh = open(str(lock_path), "w", encoding="utf-8")
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        logs = data.get("logs", [])
+        if not isinstance(logs, list):
+            logs = []
+        data["logs"] = [entry] + logs[:119]
+        tmp_path = CONFIG_PATH.parent / ".schedule.json.tmp"
+        tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp_path), str(CONFIG_PATH))
+    except Exception as exc:
+        logger.warning("No se pudo guardar el registro en schedule.json: %s", exc)
+    finally:
+        if lock_fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            except Exception:
+                pass
 
 
 def is_holiday(today: datetime.date, holidays: List[Dict[str, Any]]) -> Optional[str]:
@@ -349,13 +398,13 @@ def main() -> None:
     tones_map = {t["id"]: t for t in tones_list}
 
     if args.test_audio:
-        play_audio(tones_list[0], hardware, args.start_sec, args.duration_sec)
-        return
+        ok = play_audio(tones_list[0], hardware, args.start_sec, args.duration_sec)
+        sys.exit(0 if ok else 1)
 
     if args.tone_id:
         tone = tones_map.get(args.tone_id, tones_list[0])
-        play_audio(tone, hardware, args.start_sec, args.duration_sec)
-        return
+        ok = play_audio(tone, hardware, args.start_sec, args.duration_sec)
+        sys.exit(0 if ok else 1)
 
     if not args.schedule_id:
         logger.error("Debe especificarse --schedule-id, --tone-id o --test-audio.")
@@ -364,15 +413,6 @@ def main() -> None:
     active_profile_id = config.get("activeProfileId")
     profiles = {p["id"]: p for p in config.get("profiles", [])}
     active_profile = profiles.get(active_profile_id, {})
-
-    if active_profile.get("isSilent", False):
-        logger.info("Perfil en Modo Silencio; toque %s omitido.", args.schedule_id)
-        return
-
-    holiday_name = is_holiday(datetime.date.today(), config.get("holidays", []))
-    if holiday_name:
-        logger.info("Día festivo (%s); toque %s omitido.", holiday_name, args.schedule_id)
-        return
 
     schedules = {s["id"]: s for s in config.get("schedules", [])}
     item = schedules.get(args.schedule_id)
@@ -384,16 +424,33 @@ def main() -> None:
         logger.info("Toque %s pertenece a otro perfil; omitido.", args.schedule_id)
         return
 
+    tone = tones_map.get(item.get("toneId"), tones_list[0])
+    tone_name = str(tone.get("name", "Timbre estándar"))
+    label = str(item.get("label", "Toque escolar"))
+
+    if active_profile.get("isSilent", False):
+        logger.info("Perfil en Modo Silencio; toque %s omitido.", args.schedule_id)
+        append_execution_log(label, tone_name, "automatico", "silenciado")
+        return
+
+    holiday_name = is_holiday(datetime.date.today(), config.get("holidays", []))
+    if holiday_name:
+        logger.info("Día festivo (%s); toque %s omitido.", holiday_name, args.schedule_id)
+        append_execution_log("{0} ({1})".format(label, holiday_name), tone_name, "automatico", "omitido-festivo")
+        return
+
     item_start = float(item.get("startSec") or 0.0)
     item_dur = float(item.get("playDurationSec") or 0.0)
     logger.info("Ejecutando toque systemd: %s (%s)", item.get("label"), item.get("time"))
-    tone = tones_map.get(item.get("toneId"), tones_list[0])
-    play_audio(
+    ok = play_audio(
         tone,
         hardware,
         args.start_sec if args.start_sec > 0 else item_start,
         args.duration_sec if args.duration_sec > 0 else item_dur,
     )
+    append_execution_log(label, tone_name, "automatico", "completado" if ok else "error-audio")
+    if not ok:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

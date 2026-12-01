@@ -71,7 +71,7 @@ export interface BellLogEntry {
   label: string;
   toneName: string;
   source: 'automatico' | 'manual' | 'emergencia';
-  status: 'completado' | 'omitido-festivo' | 'silenciado';
+  status: 'completado' | 'omitido-festivo' | 'silenciado' | 'error-audio';
 }
 
 export interface BellAppState {

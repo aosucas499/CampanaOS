@@ -88,8 +88,9 @@ export default function App() {
 
       if (!state || state.locked || !browserAudioEnabled) return;
 
+      const localDate = `${current.getFullYear()}-${String(current.getMonth() + 1).padStart(2, '0')}-${String(current.getDate()).padStart(2, '0')}`;
       const hhmm = `${String(current.getHours()).padStart(2, '0')}:${String(current.getMinutes()).padStart(2, '0')}`;
-      const minuteKey = `${current.toISOString().slice(0, 10)} ${hhmm}`;
+      const minuteKey = `${localDate} ${hhmm}`;
       if (minuteKey === lastBrowserMinuteRef.current) return;
 
       const activeProfile = state.profiles.find((p) => p.id === state.activeProfileId);
@@ -102,7 +103,7 @@ export default function App() {
       const jsDay = current.getDay();
       const weekday = jsDay === 0 ? 7 : jsDay;
 
-      const match = state.schedules.find(
+      const matches = state.schedules.filter(
         (s) =>
           s.enabled &&
           s.profileId === state.activeProfileId &&
@@ -110,13 +111,14 @@ export default function App() {
           s.days.includes(weekday),
       );
 
-      if (match) {
+      if (matches.length > 0) {
         lastBrowserMinuteRef.current = minuteKey;
-        const tone = state.tones.find((t) => t.id === match.toneId);
+        const firstMatch = matches[0];
+        const tone = state.tones.find((t) => t.id === firstMatch.toneId);
         if (tone) {
           bellAudio.playTone(tone, state.hardware.masterVolume, {
-            startSec: match.startSec,
-            playDurationSec: match.playDurationSec,
+            startSec: firstMatch.startSec,
+            playDurationSec: firstMatch.playDurationSec,
           });
         }
         void fetchState();
